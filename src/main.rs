@@ -1,23 +1,16 @@
+use std::io::Write;
+use std::process::ExitStatus;
+
 use anyhow::Context;
 use clap::Parser;
-use hark::{helpers, notification::Notification, Args, Config};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use hark::{helpers, notification::Notification, stream::TriggerScanner, Args, Config};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-/// Send a notification for a line that contains one of the trigger strings,
-/// printing a warning instead of failing when a destination is unreachable
-async fn check_triggers(line: &str, args: &Args, config: &Config) {
-    let Some(triggers) = &args.triggers else {
-        return;
-    };
-
-    let contained_triggers: Vec<&str> = triggers
-        .iter()
-        .map(String::as_str)
-        .filter(|trigger| line.contains(trigger))
-        .collect();
-
-    if contained_triggers.is_empty() {
+/// Send a notification for triggers that matched, printing a warning instead
+/// of failing when a destination is unreachable
+async fn notify_triggers(matched: Vec<String>, args: &Args, config: &Config) {
+    if matched.is_empty() {
         return;
     }
 
@@ -26,12 +19,50 @@ async fn check_triggers(line: &str, args: &Args, config: &Config) {
         &args.profiles,
         args.name.as_deref(),
         "Trigger Detected".to_string(),
-        contained_triggers.join(","),
+        matched.join(","),
     )
     .send_trigger()
     .await
     {
         eprintln!("hark: failed to send trigger notification: {err}");
+    }
+}
+
+/// Forward a chunk of child output unchanged. Write errors (e.g. the reader of
+/// our stdout went away) are ignored so the child keeps being drained and the
+/// exit notification is still sent.
+fn forward(mut out: impl Write, bytes: &[u8]) {
+    let _ = out.write_all(bytes).and_then(|()| out.flush());
+}
+
+/// Notification title, message and the exit code hark should return.
+/// A child killed by signal N exits with 128 + N, as a shell reports it.
+fn exit_outcome(status: ExitStatus) -> (String, String, i32) {
+    match status.code() {
+        Some(0) => ("Process completed".to_string(), "Success".to_string(), 0),
+        Some(code) => (
+            "Process errored".to_string(),
+            format!("Exited with code {code}"),
+            code,
+        ),
+        None => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(signal) = status.signal() {
+                    return (
+                        "Process terminated".to_string(),
+                        format!("Killed by signal {signal}"),
+                        128 + signal,
+                    );
+                }
+            }
+            (
+                "Process terminated".to_string(),
+                "Killed by a signal".to_string(),
+                1,
+            )
+        }
     }
 }
 
@@ -54,59 +85,60 @@ async fn main() -> anyhow::Result<()> {
         .spawn()
         .with_context(|| format!("failed to spawn '{program}'"))?;
 
-    let stdout = child.stdout.take().context("failed to capture stdout")?;
-    let stderr = child.stderr.take().context("failed to capture stderr")?;
+    let mut stdout = child.stdout.take().context("failed to capture stdout")?;
+    let mut stderr = child.stderr.take().context("failed to capture stderr")?;
 
-    let mut stdout_lines = BufReader::new(stdout).lines();
-    let mut stderr_lines = BufReader::new(stderr).lines();
+    let triggers = args.triggers.clone().unwrap_or_default();
+    let mut stdout_scanner = TriggerScanner::new(triggers.clone());
+    let mut stderr_scanner = TriggerScanner::new(triggers);
 
+    let mut stdout_buf = [0u8; 8192];
+    let mut stderr_buf = [0u8; 8192];
     let mut stdout_done = false;
     let mut stderr_done = false;
 
-    // Read both streams until they close, echoing each line to the matching
-    // parent stream (Stdio::piped() does not write to the terminal) and
-    // checking it for trigger strings
+    // Read both streams until they close. Each chunk is forwarded to the
+    // matching parent stream as soon as it arrives, before any trigger
+    // notification is sent, so prompts without a newline show up at once
     while !(stdout_done && stderr_done) {
-        let line = tokio::select! {
-            line = stdout_lines.next_line(), if !stdout_done => match line? {
-                Some(line) => {
-                    println!("{line}");
-                    Some(line)
-                }
-                None => {
+        let matched = tokio::select! {
+            read = stdout.read(&mut stdout_buf), if !stdout_done => match read {
+                Ok(0) => {
                     stdout_done = true;
-                    None
+                    continue;
+                }
+                Ok(n) => {
+                    forward(std::io::stdout(), &stdout_buf[..n]);
+                    stdout_scanner.feed(&stdout_buf[..n])
+                }
+                Err(err) => {
+                    eprintln!("hark: failed to read child stdout: {err}");
+                    stdout_done = true;
+                    continue;
                 }
             },
-            line = stderr_lines.next_line(), if !stderr_done => match line? {
-                Some(line) => {
-                    eprintln!("{line}");
-                    Some(line)
-                }
-                None => {
+            read = stderr.read(&mut stderr_buf), if !stderr_done => match read {
+                Ok(0) => {
                     stderr_done = true;
-                    None
+                    continue;
+                }
+                Ok(n) => {
+                    forward(std::io::stderr(), &stderr_buf[..n]);
+                    stderr_scanner.feed(&stderr_buf[..n])
+                }
+                Err(err) => {
+                    eprintln!("hark: failed to read child stderr: {err}");
+                    stderr_done = true;
+                    continue;
                 }
             },
         };
 
-        if let Some(line) = line {
-            check_triggers(&line, &args, &config).await;
-        }
+        notify_triggers(matched, &args, &config).await;
     }
 
     let status = child.wait().await.context("failed to wait on child")?;
-    let (title, msg) = match status.code() {
-        Some(0) => ("Process completed".to_string(), "Success".to_string()),
-        Some(code) => (
-            "Process errored".to_string(),
-            format!("Exited with code {code}"),
-        ),
-        None => (
-            "Process terminated".to_string(),
-            "Killed by a signal".to_string(),
-        ),
-    };
+    let (title, msg, exit_code) = exit_outcome(status);
 
     // Send the notification for the exit status; a failed notification should
     // not mask the child's exit code
@@ -118,5 +150,5 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Propagate the child's exit code to the caller
-    std::process::exit(status.code().unwrap_or(1));
+    std::process::exit(exit_code);
 }

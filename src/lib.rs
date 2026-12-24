@@ -9,6 +9,7 @@ pub mod constants;
 pub mod error;
 pub mod helpers;
 pub mod notification;
+pub mod stream;
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None,arg_required_else_help = true,trailing_var_arg=true)]
